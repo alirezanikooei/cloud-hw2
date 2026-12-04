@@ -7,7 +7,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
-def _validated_name(name: str) -> str:
+class QueueUnavailable(RuntimeError):
+    """The configured queue storage could not respond."""
+
+
+def validate_name(name: str) -> str:
     if not isinstance(name, str):
         raise ValueError("invalid name")
     trimmed = name.strip()
@@ -40,7 +44,7 @@ def _locked(path: Path):
 
 def join(path: str | Path, name: str) -> int:
     """Append a name and return the queue length after the append."""
-    name = _validated_name(name)
+    name = validate_name(name)
     path = Path(path)
     with _locked(path):
         ticket = len(_read_names(path)) + 1

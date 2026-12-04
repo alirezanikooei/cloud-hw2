@@ -1,0 +1,25 @@
+Request rate (requests/s; exclude Prometheus scrapes)
+sum(rate(http_requests_total{job="app",route!="/metrics"}[1m]))
+
+HTTP error rate by status (400 invalid name; 404 empty or unknown; 503 storage unavailable)
+sum by (status) (rate(http_errors_total{job="app",route!="/metrics"}[1m]))
+
+Mean HTTP latency (seconds)
+sum(rate(http_request_duration_seconds_sum{job="app",route!="/metrics"}[1m])) / sum(rate(http_request_duration_seconds_count{job="app",route!="/metrics"}[1m]))
+
+p95 HTTP latency estimate (seconds)
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="app",route!="/metrics"}[1m])))
+
+Mean application-observed Redis command time (seconds); compare by operation and outcome
+sum by (operation,result) (rate(db_operation_duration_seconds_sum{job="app"}[1m])) / sum by (operation,result) (rate(db_operation_duration_seconds_count{job="app"}[1m]))
+
+Queue depth (sample a shared value; none during outage)
+max(queue_length{job="app"})
+
+Exporter scrape status vs Redis connectivity
+up{job="db"}
+redis_up{job="db"}
+
+Redis memory and command throughput
+redis_memory_used_bytes{job="db"}
+rate(redis_commands_processed_total{job="db"}[1m])

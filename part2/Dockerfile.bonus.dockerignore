@@ -1,0 +1,5 @@
+**
+!requirements-bonus.txt
+!app/
+!app/**
+app/**/__pycache__
