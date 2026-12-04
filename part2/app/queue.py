@@ -1,7 +1,10 @@
 """Queue stored as one UTF-8 name per line."""
 
+from contextlib import contextmanager
+import fcntl
+import os
 from pathlib import Path
-from time import sleep
+from tempfile import NamedTemporaryFile
 
 
 def _validated_name(name: str) -> str:
@@ -24,23 +27,46 @@ def _read_names(path: Path) -> list[str]:
         return []
 
 
+@contextmanager
+def _locked(path: Path):
+    # Lock a stable inode shared by all replicas, even when queue.txt is replaced.
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def join(path: str | Path, name: str) -> int:
     """Append a name and return the queue length after the append."""
     name = _validated_name(name)
     path = Path(path)
-    ticket = len(_read_names(path)) + 1
-    # Give overlapping requests time to see the same initial queue length.
-    sleep(0.01)
-    with path.open("a", encoding="utf-8") as queue:
-        queue.write(name + "\n")
-    return ticket
+    with _locked(path):
+        ticket = len(_read_names(path)) + 1
+        with path.open("a", encoding="utf-8") as queue:
+            queue.write(name + "\n")
+        return ticket
 
 
 def take(path: str | Path) -> str:
     """Remove and return the first name, or raise LookupError."""
     path = Path(path)
-    names = _read_names(path)
-    if not names:
+    if not path.parent.is_dir():
         raise LookupError("empty")
-    path.write_text("".join(name + "\n" for name in names[1:]), encoding="utf-8")
-    return names[0]
+    with _locked(path):
+        names = _read_names(path)
+        if not names:
+            raise LookupError("empty")
+        temp_path = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", dir=path.parent, encoding="utf-8", delete=False
+            ) as temp:
+                temp_path = Path(temp.name)
+                temp.writelines(name + "\n" for name in names[1:])
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        return names[0]
