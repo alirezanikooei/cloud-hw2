@@ -1,0 +1,55 @@
+name: Deploy a Git tag to Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Git tag to deploy
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: queue-pages-publication
+      queue: max
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Validate the Git tag name
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: git check-ref-format "refs/tags/$VERSION"
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: actions/configure-pages@v5
+      - name: Set the published version
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import os
+          from pathlib import Path
+
+          page = Path("part2/site/index.html")
+          source = page.read_text(encoding="utf-8")
+          if source.count("__VERSION__") != 1:
+              raise SystemExit("Expected exactly one version placeholder")
+          page.write_text(source.replace("__VERSION__", html.escape(os.environ["VERSION"])), encoding="utf-8")
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: part2/site
+      - uses: actions/deploy-pages@v4
+        id: publish

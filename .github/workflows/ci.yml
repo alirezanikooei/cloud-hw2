@@ -1,0 +1,174 @@
+name: Queue CI and release
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: queue-ci-${{ github.event_name }}-${{ github.ref }}
+  queue: max
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: part2/Dockerfile
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install ruff==0.11.13
+      - run: ruff check part2/app
+
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: part2
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: pytest
+
+  build:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      artifact: lab-queue-image-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Derive a stable version from the commit
+        id: version
+        run: |
+          stamp=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)
+          echo "value=v${stamp}-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Build and save the queue image
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          docker build --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" -t "lab-queue:$VERSION" part2
+          docker save -o lab-queue.tar "lab-queue:$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-queue-image-${{ github.run_attempt }}
+          path: lab-queue.tar
+          compression-level: 0
+          retention-days: 7
+
+  push:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the current main revision
+        id: head
+        run: |
+          main_ref=$(git ls-remote --exit-code origin refs/heads/main)
+          if [[ "${main_ref%%[[:space:]]*}" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v5
+        if: steps.head.outputs.current == 'true'
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+      - name: Publish the image and update latest
+        if: steps.head.outputs.current == 'true'
+        id: publish
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lab-queue"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if image_status=$(docker buildx imagetools inspect "$image:$VERSION" 2>&1); then
+            echo "Version already exists. Keeping its manifest."
+          elif [[ "$image_status" == *"not found"* || "$image_status" == *"manifest unknown"* ]]; then
+            docker load -i lab-queue.tar
+            docker tag "lab-queue:$VERSION" "$image:$VERSION"
+            docker push "$image:$VERSION"
+          else
+            printf '%s\n' "$image_status" >&2
+            exit 1
+          fi
+          docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image:$VERSION"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+  tag:
+    needs: [build, push]
+    if: needs.push.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create or verify the annotated Git tag
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if git ls-remote --exit-code origin "refs/tags/$VERSION"; then
+            git fetch origin "refs/tags/$VERSION:refs/tags/$VERSION"
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then exit "$status"; fi
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$VERSION" "$GITHUB_SHA" -m "Lab queue release $GITHUB_SHA"
+            git push origin "refs/tags/$VERSION"
+          fi
+          test "$(git cat-file -t "refs/tags/$VERSION")" = tag
+          test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$GITHUB_SHA"
+
+  pages:
+    needs: [build, push, tag]
+    if: needs.push.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: queue-pages-publication
+      queue: max
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/configure-pages@v5
+      - name: Set the published version
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import os
+          from pathlib import Path
+
+          page = Path("part2/site/index.html")
+          source = page.read_text(encoding="utf-8")
+          if source.count("__VERSION__") != 1:
+              raise SystemExit("Expected exactly one version placeholder")
+          page.write_text(source.replace("__VERSION__", html.escape(os.environ["VERSION"])), encoding="utf-8")
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: part2/site
+      - uses: actions/deploy-pages@v4
+        id: publish
