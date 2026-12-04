@@ -48,8 +48,13 @@ jobs:
               raise SystemExit("Expected exactly one version placeholder")
           page.write_text(source.replace("__VERSION__", html.escape(os.environ["VERSION"])), encoding="utf-8")
           PY
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: part2/site
-      - uses: actions/deploy-pages@v4
+          name: github-pages-${{ github.run_attempt }}
+      - name: Allow the uploaded artifact to become visible
+        run: sleep 8
+      - uses: actions/deploy-pages@v5.0.1
         id: publish
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
